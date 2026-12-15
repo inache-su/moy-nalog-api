@@ -42,3 +42,6 @@ test_output/
 *.log
 Thumbs.db
 uv.lock
+
+
+/.local-config/
