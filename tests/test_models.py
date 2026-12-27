@@ -6,15 +6,28 @@ import pytest
 from pydantic import ValidationError
 
 from moy_nalog import (
+    AuthResult,
     Client,
     IncomeType,
     Receipt,
     ServiceItem,
+    SessionData,
+    SMSChallenge,
     UserProfile,
 )
 
 
 class TestServiceItem:
+    def test_assignment_keeps_receipt_fields_valid(self):
+        item = ServiceItem(name="Test", amount=1)
+        buyer = Client()
+        with pytest.raises(ValidationError):
+            item.amount = Decimal("-1")
+        with pytest.raises(ValidationError):
+            buyer.inn = "invalid"
+        assert item.total == 1
+        assert buyer.inn is None
+
     def test_creation(self):
         item = ServiceItem(name="Test", amount=Decimal("100.00"))
         assert item.name == "Test"
@@ -126,6 +139,17 @@ class TestReceipt:
 
 
 class TestUserProfile:
+    def test_sensitive_fields_are_hidden_from_diagnostics(self):
+        value = "private-marker"
+        session = SessionData(access_token=value, refresh_token=value, device_id=value, inn=value)
+        assert value not in repr(session)
+        assert value not in repr(AuthResult(token=value, refreshToken=value, profile={"inn": value}))
+        assert value not in repr(SMSChallenge(challengeToken=value))
+        assert SessionData.model_validate_json(session.model_dump_json()) == session
+        with pytest.raises(ValidationError) as exc:
+            AuthResult(token=value, profile={})
+        assert value not in str(exc.value)
+
     def test_from_api_response(self):
         data = {
             "inn": "123456789012",

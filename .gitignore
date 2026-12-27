@@ -19,6 +19,8 @@ env/
 .env
 .env.local
 session.json
+.moy-nalog-session.json
+.moy-nalog-*.tmp
 *.pkl
 
 # IDE

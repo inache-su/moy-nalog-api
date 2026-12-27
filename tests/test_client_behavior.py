@@ -7,6 +7,7 @@ import os
 import stat
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Event, get_ident
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -30,6 +31,7 @@ from moy_nalog import (
     ValidationError,
 )
 from moy_nalog.exceptions import MoyNalogError, SMSError, SMSRateLimitError
+from moy_nalog.models import SessionData
 
 
 class FakeResponse:
@@ -61,6 +63,58 @@ def _attach_http(client: MoyNalogClient, **mock_kwargs) -> MagicMock:
 
 
 class TestSessionFilePermissions:
+    async def test_close_skips_saved_state_and_failed_replace_preserves_it(self, tmp_path, monkeypatch):
+        path = tmp_path / "session.json"
+        client = MoyNalogClient(session_file=path)
+        client.set_tokens("first", inn="account")
+        await client._save_session_async()
+        original = path.read_bytes()
+        replace = MagicMock(side_effect=OSError("write failed"))
+        monkeypatch.setattr(os, "replace", replace)
+        await client.close()
+        replace.assert_not_called()
+        client.set_tokens("second", inn="account")
+        await client.close()
+        replace.assert_called_once()
+        assert path.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [path]
+
+    async def test_clear_during_background_write_discards_snapshot(self, tmp_path, monkeypatch):
+        client = MoyNalogClient(session_file=tmp_path / "session.json")
+        client.set_tokens("first", inn="account")
+        started, proceed = Event(), Event()
+        dump = SessionData.model_dump_json
+
+        def paused_dump(session):
+            started.set()
+            assert proceed.wait(5)
+            return dump(session)
+
+        monkeypatch.setattr(SessionData, "model_dump_json", paused_dump)
+        pending = asyncio.create_task(client._save_session_async())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            client.clear_session()
+        finally:
+            proceed.set()
+            await pending
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+    def test_private_file_and_symlink_target_are_isolated(self, tmp_path):
+        path = tmp_path / "session.json"
+        link = tmp_path / "link"
+        with MoyNalogClientSync(session_file=path) as client:
+            client.set_tokens("first", inn="account")
+        link.symlink_to(path)
+        with MoyNalogClientSync(session_file=link) as client:
+            assert not client.is_authenticated
+            client.set_tokens("second", inn="other")
+        assert MoyNalogClient(session_file=path).inn == "account"
+        assert MoyNalogClient(session_file=link).inn == "other"
+        path.chmod(0o644)
+        assert not MoyNalogClient(session_file=path).is_authenticated
+
     def test_save_session_creates_owner_only_file(self, tmp_path):
         if os.name == "nt":
             pytest.skip("POSIX permission bits not meaningful on Windows")
@@ -164,6 +218,56 @@ class TestReceiptUuidValidation:
 
 
 class TestAuthErrorClassification:
+    async def test_account_mismatch_preserves_state(self):
+        async with MoyNalogClient() as client:
+            client.set_tokens("first", inn="original")
+            client._request = AsyncMock(side_effect=[
+                {"token": "second", "profile": {"inn": "other"}}, {"inn": "other"},
+            ])
+            with pytest.raises(AuthenticationError):
+                await client.auth_by_password("original", "unused")
+            with pytest.raises(AuthenticationError):
+                await client.get_user_profile()
+            assert (client.access_token, client.inn) == ("first", "original")
+
+    @pytest.mark.parametrize("sms", [False, True])
+    def test_sync_login_reuse_and_restore(self, tmp_path, caplog, sms):
+        path = tmp_path / "session.json"
+        caplog.set_level(logging.INFO, logger="moy_nalog.client")
+        profile = {"inn": "private-account"}
+        login = FakeResponse(200, {"token": "first", "refreshToken": "initial", "profile": profile})
+        responses = [login, FakeResponse(200, {"approvedReceiptUuid": VALID_RECEIPT_UUID})]
+        if sms:
+            responses.insert(0, FakeResponse(200, {"challengeToken": "challenge"}))
+        with MoyNalogClientSync(session_file=path) as client:
+            http = _attach_http(client._client, post=AsyncMock(side_effect=responses))
+            if sms:
+                phone = "7" + "0" * 10
+                challenge = client.request_sms_code(phone)
+                client.auth_by_sms(phone, challenge.challenge_token, "0" * 6)
+                assert http.post.call_args_list[0].args[0].endswith("/v2/auth/challenge/sms/start")
+                assert http.post.call_args_list[1].args[0].endswith("/v1/auth/challenge/sms/verify")
+            else:
+                client.auth_by_password(profile["inn"], "unused")
+            receipt = client.create_receipt_multi([ServiceItem(name="Test", amount=1)])
+            assert receipt.print_url == client.get_receipt_print_url(receipt.uuid)
+            assert http.post.await_count == 2 + int(sms)
+            device = client.device_id
+        assert profile["inn"] not in caplog.text and receipt.uuid not in caplog.text
+        with MoyNalogClientSync(session_file=path) as restored:
+            assert restored.inn == profile["inn"] and restored.device_id == device
+            assert restored.refresh_token == "initial"
+            assert restored.token_expires_at is None and restored.is_token_expired
+            http = _attach_http(
+                restored._client, get=AsyncMock(return_value=FakeResponse(200, profile)),
+                post=AsyncMock(return_value=FakeResponse(200, {"token": "second"})),
+            )
+            assert restored.refresh_access_token() and restored.access_token == "second"
+            assert restored.get_user_profile().inn == restored.inn
+            http.post.assert_awaited_once()
+            restored.clear_session()
+        assert not path.exists()
+
     async def test_password_error_becomes_invalid_credentials(self):
         async with MoyNalogClient() as client:
             client._request = AsyncMock(side_effect=MoyNalogError("Wrong password", code="E1"))
@@ -210,6 +314,43 @@ class TestAuthErrorClassification:
 
 
 class TestRefreshTokenErrorHandling:
+    @pytest.mark.parametrize("invalid", [{"token": "bad\nvalue"}, {"token": "new", "refreshToken": 1},
+                                         {"token": "new", "profile": {"inn": "other"}}])
+    async def test_bad_refresh_leaves_session_intact(self, invalid):
+        async with MoyNalogClient() as client:
+            client.set_tokens("first", "initial", "account")
+            client._request = AsyncMock(return_value=invalid)
+            assert not await client.refresh_access_token()
+            assert (client.access_token, client.refresh_token, client.inn) == ("first", "initial", "account")
+
+    async def test_missing_expiry_reuses_new_token_until_401(self):
+        async with MoyNalogClient() as client:
+            client.set_tokens("first", "initial", "account")
+            ok = FakeResponse(200, {"content": []}, b"print")
+            http = _attach_http(
+                client,
+                get=AsyncMock(side_effect=[ok, ok, FakeResponse(401), ok]),
+                post=AsyncMock(return_value=FakeResponse(200, {"token": "next"})),
+            )
+            await client.get_incomes()
+            assert await client.download_receipt_raw(VALID_RECEIPT_UUID) == b"print"
+            assert http.post.await_count == 1
+            await client.get_incomes()
+            assert http.post.await_count == 2
+            assert http.get.await_count == 4
+
+    async def test_failed_proactive_refresh_does_not_repeat_on_401(self):
+        async with MoyNalogClient() as client:
+            client.set_tokens("first", "initial", "account")
+            http = _attach_http(
+                client, get=AsyncMock(return_value=FakeResponse(401)),
+                post=AsyncMock(return_value=FakeResponse(503)),
+            )
+            with pytest.raises(TokenExpiredError):
+                await client.get_incomes()
+            http.post.assert_awaited_once()
+            http.get.assert_awaited_once()
+
     async def test_programming_error_propagates(self):
         async with MoyNalogClient() as client:
             client.set_tokens("t", "refresh", "123456789012")
@@ -335,6 +476,70 @@ class TestServiceUnavailableHandling:
 
 
 class TestRequestRetry:
+    async def test_concurrent_first_use_builds_one_http_client_off_loop(self, monkeypatch):
+        async with MoyNalogClient() as client:
+            create = client._create_client
+            threads = []
+
+            def build():
+                threads.append(get_ident())
+                return create()
+
+            monkeypatch.setattr(client, "_create_client", build)
+            first, second = await asyncio.gather(client._get_client(), client._get_client())
+            assert first is second
+            assert len(threads) == 1 and threads[0] != get_ident()
+        assert first.is_closed
+
+    @pytest.mark.parametrize("operation", ["profile", "create", "download", "refresh"])
+    async def test_session_change_blocks_stale_responses_and_replays(self, operation):
+        async with MoyNalogClient() as client:
+            def switch(*args, **kwargs):
+                client.set_tokens("second", "rotated", "other", expire_at=_future())
+                if operation == "profile":
+                    return FakeResponse(200, {"inn": "original"})
+                if operation == "refresh":
+                    return FakeResponse(200, {"token": "stale"})
+                return FakeResponse(401)
+
+            client.set_tokens("first", "initial", "original", None if operation == "refresh" else _future())
+            http = _attach_http(client, get=AsyncMock(side_effect=switch), post=AsyncMock(side_effect=switch))
+            with pytest.raises(ReceiptCreationUnknownError if operation == "create" else AuthenticationError):
+                if operation == "create":
+                    await client.create_receipt("Service", 1)
+                elif operation == "download":
+                    await client.download_receipt_raw(VALID_RECEIPT_UUID)
+                else:
+                    await client.get_user_profile()
+            assert client.inn == "other"
+            assert client.access_token == "second"
+            assert http.get.await_count + http.post.await_count == 1
+
+    @pytest.mark.parametrize("method,location,allowed", [
+        ("POST", "/other", False),
+        ("POST", "https://other.invalid/path", False),
+        ("GET", "http://lknpd.nalog.ru/path", False),
+        ("GET", "https://other.invalid/path", False),
+        ("GET", "/other", True),
+    ])
+    async def test_redirect_policy(self, method, location, allowed):
+        requests = []
+
+        def handle(request):
+            requests.append(request.method)
+            if len(requests) == 1:
+                return httpx.Response(307, headers={"location": location})
+            return httpx.Response(200, json={"ok": True})
+
+        async with MoyNalogClient() as client:
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            if allowed:
+                assert await client._request(method, "/x") == {"ok": True}
+            else:
+                with pytest.raises(MoyNalogError):
+                    await client._request(method, "/x")
+            assert len(requests) == 1 + int(allowed)
+
     async def test_404_remains_generic_without_not_found_opt_in(self):
         async with MoyNalogClient() as client:
             _attach_http(
@@ -423,6 +628,38 @@ class TestSyncLoopGuard:
 
 
 class TestReceiptCreationOutcome:
+    async def test_invalid_server_id_keeps_payload(self):
+        async with MoyNalogClient() as client:
+            client.set_tokens("test", inn="account")
+            http = _attach_http(client, post=AsyncMock(return_value=FakeResponse(
+                200, {"approvedReceiptUuid": "invalid/path"},
+            )))
+            with pytest.raises(ReceiptCreationUnknownError) as exc:
+                await client.create_receipt("Service", 1)
+            assert exc.value.payload == http.post.call_args.kwargs["json"]
+            http.post.assert_awaited_once()
+
+    @pytest.mark.parametrize("body", [
+        "<html>", "[]", '{"success": false}', '{"code":"receipt.invalid"}',
+        '{"approvedReceiptUuid":"other12345"}',
+    ])
+    async def test_invalid_cancellation_is_not_success(self, body):
+        async with MoyNalogClient() as client:
+            client.set_tokens("test", inn="account")
+            http = _attach_http(client, post=AsyncMock(return_value=httpx.Response(200, text=body)))
+            with pytest.raises(ReceiptError):
+                await client.cancel_receipt(VALID_RECEIPT_UUID)
+            http.post.assert_awaited_once()
+
+    @pytest.mark.parametrize("status,error", [(401, TokenExpiredError), (429, RateLimitError)])
+    async def test_strict_cancellation_preserves_error(self, status, error):
+        async with MoyNalogClient(strict_api_errors=True) as client:
+            client.set_tokens("test", inn="account")
+            http = _attach_http(client, post=AsyncMock(return_value=FakeResponse(status)))
+            with pytest.raises(error):
+                await client.cancel_receipt(VALID_RECEIPT_UUID)
+            http.post.assert_awaited_once()
+
     @pytest.mark.parametrize("multi", [False, True])
     async def test_accepted_receipt_lost_response_then_duplicate(self, multi):
         submissions = []
@@ -567,6 +804,30 @@ class TestReceiptCreationOutcome:
 
 
 class TestReceiptCandidateLookup:
+    @pytest.mark.parametrize("page", [
+        {"content": [], "currentOffset": 2}, {"content": [], "totalCount": 1},
+    ])
+    async def test_inconsistent_page_never_confirms_absence(self, page):
+        async with MoyNalogClient() as client:
+            client.set_tokens("test", inn="account")
+            http = _attach_http(client, post=AsyncMock(return_value=FakeResponse(200)),
+                                get=AsyncMock(return_value=FakeResponse(200, page)))
+            with pytest.raises(ReceiptCreationUnknownError) as exc:
+                await client.create_receipt("Service", 1)
+            with pytest.raises(ReceiptCreationUnknownError, match="pagination"):
+                await client.find_receipt_candidates(exc.value.payload)
+            http.get.assert_awaited_once()
+
+    async def test_invalid_pages_and_dates_do_not_reach_http(self):
+        async with MoyNalogClient() as client:
+            client.set_tokens("test", inn="account")
+            client._request = AsyncMock()
+            for params in ({"limit": 0}, {"offset": -1},
+                           {"from_date": datetime(2026, 2, 1), "to_date": datetime(2026, 1, 1)}):
+                with pytest.raises(ValidationError):
+                    await client.get_incomes(**params)
+            client._request.assert_not_awaited()
+
     async def test_pagination_matching_and_utc_date(self):
         payload = {
             "operationTime": "2026-09-28T01:00:00+03:00",

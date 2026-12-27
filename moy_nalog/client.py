@@ -6,16 +6,18 @@ The most complete and modern Python client for Russian self-employed tax service
 
 import asyncio
 import inspect
-import json
 import logging
 import os
-import random
 import secrets
+import stat
 import string
 from collections.abc import Coroutine
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import mkstemp
+from threading import Lock
 from types import TracebackType
 from typing import Any, TypeVar
 from uuid import UUID
@@ -150,7 +152,12 @@ class MoyNalogClient:
         self._token_expire_at: datetime | None = None
         self._inn: str | None = None
         self._client: httpx.AsyncClient | None = None
+        self._client_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[bool] | None = None
+        self._session_epoch = 0
+        self._refresh_on_401_only = False
+        self._session_lock = Lock()
+        self._pending_session: SessionData | None = None
 
         if self.session_file:
             self._load_session()
@@ -202,7 +209,7 @@ class MoyNalogClient:
         expire_at = self._token_expire_at
         if expire_at.tzinfo is None:
             expire_at = expire_at.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) >= (expire_at - margin)
+        return datetime.now(timezone.utc) + margin >= expire_at
 
     # ==================== CONTEXT MANAGER ====================
 
@@ -223,11 +230,11 @@ class MoyNalogClient:
         """Close HTTP client and save session."""
         if self._refresh_task is not None and not self._refresh_task.done():
             await asyncio.shield(self._refresh_task)
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-        if self.session_file and self.is_authenticated:
-            await self._save_session_async()
+        async with self._client_lock:
+            if self._client:
+                await self._client.aclose()
+                self._client = None
+        await self._save_session_async()
 
     # ==================== INTERNAL METHODS ====================
 
@@ -291,13 +298,13 @@ class MoyNalogClient:
         )
 
     @staticmethod
-    def _response_data(response: httpx.Response) -> dict[str, Any]:
+    def _response_data(response: httpx.Response) -> dict[str, Any] | None:
         """Read a JSON object, leaving malformed bodies for endpoint validation."""
         try:
             data = response.json()
-        except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
+        except (ValueError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
 
     @classmethod
     def _response_error(cls, response: httpx.Response, data: dict[str, Any]) -> MoyNalogError:
@@ -348,28 +355,26 @@ class MoyNalogClient:
             self.RETRY_BASE_DELAY * (2 ** attempt),
             self.RETRY_MAX_DELAY,
         )
-        delay = base_delay + random.uniform(0, self.RETRY_JITTER)
-        logger.warning(
-            f"{context} (attempt {attempt + 1}/{self.max_retries}), "
-            f"retrying in {delay:.1f}s: {error}"
-        )
+        delay = base_delay + secrets.SystemRandom().uniform(0, self.RETRY_JITTER)
+        logger.warning("%s (%s, attempt %d/%d), retrying in %.1fs",
+                       context, type(error).__name__, attempt + 1, self.max_retries, delay)
         await asyncio.sleep(delay)
 
-    async def _process_auth_result(self, data: dict[str, Any], method: str) -> UserProfile:
+    async def _process_auth_result(
+        self, data: dict[str, Any], method: str, expected_inn: str | None = None,
+    ) -> UserProfile:
         """Store tokens from auth response and return profile."""
         result = AuthResult.model_validate(data)
         profile = result.profile or UserProfile.model_validate(data.get("profile", {}))
+        if expected_inn is not None and profile.inn != expected_inn:
+            raise AuthenticationError("Login returned a different account")
 
-        self._access_token = result.access_token
-        self._refresh_token = result.refresh_token
-        self._token_expire_at = result.token_expire_in
-
-        self._inn = profile.inn
-
-        if self.session_file:
-            await self._save_session_async()
-
-        logger.info(f"Authenticated by {method}, INN: {self._inn}")
+        self.set_tokens(result.access_token, result.refresh_token, profile.inn, result.token_expire_in)
+        self._refresh_on_401_only = result.token_expire_in is None
+        epoch = self._session_epoch
+        await self._save_session_async()
+        self._check_session(epoch)
+        logger.info("Authenticated by %s", method)
         return profile
 
     def _get_tz(self) -> ZoneInfo:
@@ -424,49 +429,59 @@ class MoyNalogClient:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
-            client_kwargs: dict[str, Any] = {
-                "timeout": httpx.Timeout(self.timeout),
-                "follow_redirects": True,
-                "verify": self.verify_ssl,
-            }
-
-            if self.proxy:
-                # URL-encode credentials in proxy URL
-                encoded_proxy = self._encode_proxy_url(self.proxy)
-
-                if self._is_socks_proxy():
-                    # SOCKS proxy requires httpx-socks
-                    try:
-                        from httpx_socks import (  # type: ignore[import-not-found]
-                            AsyncProxyTransport,
-                        )
-                    except ImportError as e:
-                        raise ImportError(
-                            "SOCKS proxy support requires httpx-socks. "
-                            "Install with: pip install moy-nalog-api[socks]"
-                        ) from e
-                    transport = AsyncProxyTransport.from_url(encoded_proxy)
-                    client_kwargs["transport"] = transport
-                else:
-                    # HTTP/HTTPS proxy - native httpx support
-                    proxy_arg = "proxy" if "proxy" in inspect.signature(httpx.AsyncClient).parameters else "proxies"
-                    # ssl_context is only needed for https:// proxy connections
-                    is_https_proxy = encoded_proxy.lower().startswith("https://")
-                    if not self.verify_ssl and is_https_proxy:
-                        # Create proxy with SSL verification disabled for HTTPS proxy
-                        import ssl
-                        ssl_context = ssl.create_default_context()
-                        ssl_context.check_hostname = False
-                        ssl_context.verify_mode = ssl.CERT_NONE
-                        client_kwargs[proxy_arg] = httpx.Proxy(
-                            url=encoded_proxy,
-                            ssl_context=ssl_context,
-                        )
-                    else:
-                        client_kwargs[proxy_arg] = encoded_proxy
-
-            self._client = httpx.AsyncClient(**client_kwargs)
+            async with self._client_lock:
+                if self._client is None or self._client.is_closed:
+                    # Building the TLS context reads the certificate bundle from disk.
+                    self._client = await asyncio.to_thread(self._create_client)
         return self._client
+
+    def _create_client(self) -> httpx.AsyncClient:
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self.timeout),
+            "follow_redirects": False,
+            "verify": self.verify_ssl,
+        }
+
+        if self.proxy:
+            # URL-encode credentials in proxy URL
+            encoded_proxy = self._encode_proxy_url(self.proxy)
+
+            if self._is_socks_proxy():
+                # SOCKS proxy requires httpx-socks
+                try:
+                    from httpx_socks import (  # type: ignore[import-not-found]
+                        AsyncProxyTransport,
+                    )
+                except ImportError as e:
+                    raise ImportError(
+                        "SOCKS proxy support requires httpx-socks. "
+                        "Install with: pip install moy-nalog-api[socks]"
+                    ) from e
+                transport = AsyncProxyTransport.from_url(encoded_proxy)
+                client_kwargs["transport"] = transport
+            else:
+                # HTTP/HTTPS proxy - native httpx support
+                proxy_arg = "proxy" if "proxy" in inspect.signature(httpx.AsyncClient).parameters else "proxies"
+                # ssl_context is only needed for https:// proxy connections
+                is_https_proxy = encoded_proxy.lower().startswith("https://")
+                if not self.verify_ssl and is_https_proxy:
+                    # Create proxy with SSL verification disabled for HTTPS proxy
+                    import ssl
+                    ssl_context = ssl.create_default_context()
+                    ssl_context.check_hostname = False
+                    ssl_context.verify_mode = ssl.CERT_NONE
+                    client_kwargs[proxy_arg] = httpx.Proxy(
+                        url=encoded_proxy,
+                        ssl_context=ssl_context,
+                    )
+                else:
+                    client_kwargs[proxy_arg] = encoded_proxy
+
+        return httpx.AsyncClient(**client_kwargs)
+
+    def _check_session(self, epoch: int) -> None:
+        if epoch != self._session_epoch:
+            raise AuthenticationError("Session changed during the request")
 
     async def _request(
         self,
@@ -475,77 +490,95 @@ class MoyNalogClient:
         payload: dict[str, Any] | None = None,
         with_auth: bool = False,
         api_version: str = "v1",
-        _allow_retry_on_401: bool = True,
         _allow_not_found: bool = False,
     ) -> dict[str, Any]:
-        """
-        Make HTTP request with retry logic.
+        response = await self._send(
+            method, endpoint, payload, with_auth=with_auth, api_version=api_version,
+            allow_not_found=_allow_not_found,
+        )
+        data = self._response_data(response)
+        if data is None and (endpoint == "/cancel" or endpoint.startswith("/receipt/")):
+            raise MoyNalogError("Expected a JSON object in the receipt response")
+        return data if data is not None else {}
 
-        Raises:
-            NetworkError: On network failures
-            MoyNalogError: On API errors
-        """
-        if with_auth and self.auto_refresh_token and self.is_token_expired and self._refresh_token:
+    async def _send(
+        self,
+        method: str,
+        endpoint: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        with_auth: bool,
+        api_version: str = "v1",
+        allow_not_found: bool = False,
+        download: bool = False,
+    ) -> httpx.Response:
+        """Share authentication and retry budgets across JSON and binary requests."""
+        epoch = self._session_epoch
+        can_refresh = with_auth and self.auto_refresh_token and bool(self._refresh_token)
+        if can_refresh and not self._refresh_on_401_only and self.is_token_expired:
             await self._do_refresh_token()
+            can_refresh = False
 
         base_url = self.API_URL_V1 if api_version == "v1" else self.API_URL_V2
         url = f"{base_url}{endpoint}"
-        headers = self._get_headers(with_auth)
         client = await self._get_client()
-
-        last_error: Exception | None = None
-        refreshed_on_401 = False
+        last_error: NetworkError | None = None
         creating_receipt = method == "POST" and endpoint == "/income"
 
         attempt = 0
         while attempt < self.max_retries:
             try:
+                self._check_session(epoch)
+                token = self._access_token
+                headers = self._get_headers(with_auth)
                 if method == "GET":
                     response = await client.get(url, headers=headers, params=payload)
+                    if 300 <= response.status_code < 400:
+                        # Follow only GET redirects that stay on the original HTTPS origin.
+                        for _ in range(client.max_redirects):
+                            redirect = response.next_request
+                            if (
+                                redirect is None or redirect.url.scheme != "https"
+                                or redirect.url.netloc != response.request.url.netloc
+                                or redirect.url.userinfo
+                            ):
+                                break
+                            self._check_session(epoch)
+                            response = await client.send(redirect)
                 else:
                     response = await client.post(url, headers=headers, json=payload)
 
-                data = self._response_data(response)
-
-                if (
-                    response.status_code == 401
-                    and with_auth
-                    and _allow_retry_on_401
-                    and not refreshed_on_401
-                    and self.auto_refresh_token
-                    and self._refresh_token
-                ):
-                    logger.debug("Got 401, attempting token refresh and retry")
-                    if (
-                        headers.get("Authorization") != self._get_headers(True).get("Authorization")
-                        or await self._do_refresh_token()
-                    ):
-                        refreshed_on_401 = True
-                        headers = self._get_headers(with_auth)
+                if creating_receipt and epoch != self._session_epoch:
+                    raise ReceiptCreationUnknownError(
+                        "Session changed after submission. Verify the receipt in the original account.",
+                        payload=payload or {},
+                    )
+                self._check_session(epoch)
+                if 200 <= response.status_code < 300:
+                    return response
+                if response.status_code == 401 and can_refresh:
+                    can_refresh = False
+                    if token != self._access_token or await self._do_refresh_token():
                         continue
-                if response.status_code >= 400:
-                    error = self._response_error(response, data)
-                    if isinstance(error, (TokenExpiredError, RateLimitError)):
-                        raise error
-                    if creating_receipt and error.code == "receipt.duplication":
-                        raise DuplicateReceiptError(
-                            error.message, code=error.code, response=data, payload=payload or {},
-                        )
-                    if isinstance(error, ServiceUnavailableError):
-                        raise error
-                    if response.status_code == 404 and _allow_not_found:
-                        raise _ResourceNotFoundError(
-                            error.message,
-                            code=error.code,
-                            response=data,
-                        )
-                    if creating_receipt and response.status_code >= 500:
-                        raise ReceiptCreationUnknownError(
-                            error.message, code=error.code, response=data, payload=payload or {},
-                        )
+                data = self._response_data(response) or {}
+                error = self._response_error(response, data)
+                if isinstance(error, (TokenExpiredError, RateLimitError)):
                     raise error
-
-                return data
+                if creating_receipt and error.code == "receipt.duplication":
+                    raise DuplicateReceiptError(
+                        error.message, code=error.code, response=data, payload=payload or {},
+                    )
+                if isinstance(error, ServiceUnavailableError):
+                    raise error
+                if response.status_code == 404 and allow_not_found:
+                    raise _ResourceNotFoundError(error.message, code=error.code, response=data)
+                if creating_receipt and not 400 <= response.status_code < 500:
+                    raise ReceiptCreationUnknownError(
+                        error.message, code=error.code, response=data, payload=payload or {},
+                    )
+                if not download or response.status_code < 500:
+                    raise error
+                last_error = NetworkError(f"HTTP {response.status_code}")
 
             except httpx.TimeoutException as e:
                 last_error = NetworkError(f"Request timeout: {e}")
@@ -563,7 +596,7 @@ class MoyNalogClient:
                     ) from e
                 raise
             except Exception as e:
-                logger.error("Unexpected error in _request", exc_info=True)
+                logger.error("Unexpected request error (%s)", type(e).__name__)
                 if creating_receipt:
                     raise ReceiptCreationUnknownError(
                         "Unexpected receipt creation response; reconcile the outcome",
@@ -581,75 +614,88 @@ class MoyNalogClient:
 
     # ==================== SESSION MANAGEMENT ====================
 
-    def _save_session(self) -> None:
-        """Save session to file."""
-        if not self.session_file or not self._access_token:
-            return
+    def _update_session(
+        self, access_token: str, refresh_token: str | None, inn: str | None,
+        expire_at: datetime | None,
+    ) -> None:
+        session = SessionData(
+            access_token=access_token, refresh_token=refresh_token, inn=inn,
+            device_id=self._device_id, token_expire_at=expire_at,
+        )
+        self._access_token = session.access_token
+        self._refresh_token = session.refresh_token
+        self._inn = session.inn
+        self._token_expire_at = session.token_expire_at
+        if self.session_file:
+            with self._session_lock:
+                self._pending_session = session
 
+    def _save_session(self) -> None:
+        """Publish only the latest snapshot, with private permissions from creation."""
+        session = self._pending_session
+        if not self.session_file or session is None:
+            return
         try:
-            session = SessionData(
-                access_token=self._access_token,
-                refresh_token=self._refresh_token,
-                inn=self._inn,
-                device_id=self._device_id,
-                token_expire_at=self._token_expire_at,
-            )
-            payload = session.model_dump_json(indent=2)
-            fd = os.open(
-                self.session_file,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                0o600,
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-            try:  # noqa: SIM105
-                os.chmod(self.session_file, 0o600)
-            except OSError:
-                pass
-            logger.debug(f"Session saved to {self.session_file}")
-        except Exception as e:
-            logger.warning(f"Failed to save session: {e}")
+            fd, name = mkstemp(dir=self.session_file.parent, prefix=".moy-nalog-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(session.model_dump_json())
+                with self._session_lock:
+                    if session is self._pending_session:
+                        os.replace(name, self.session_file)
+                        self._pending_session = None
+                        name = ""
+            finally:
+                if name:
+                    Path(name).unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Failed to save session (%s)", type(e).__name__)
 
     async def _save_session_async(self) -> None:
-        """Persist the session off the event loop to avoid blocking it."""
-        if not self.session_file or not self._access_token:
-            return
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._save_session)
+        if self._pending_session is not None:
+            await asyncio.to_thread(self._save_session)
 
     def _load_session(self) -> bool:
-        """Load session from file."""
-        if not self.session_file or not self.session_file.exists():
+        """Restore a private regular file without following symbolic links."""
+        if not self.session_file:
             return False
-
         try:
-            data = json.loads(self.session_file.read_text(encoding="utf-8"))
-            session = SessionData.model_validate(data)
-
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(self.session_file, flags), "rb") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or (
+                    os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077)
+                ):
+                    logger.warning("Ignoring session file with unsafe ownership or permissions")
+                    return False
+                session = SessionData.model_validate_json(f.read())
             self._access_token = session.access_token
             self._refresh_token = session.refresh_token
             self._inn = session.inn
             self._device_id = session.device_id
             self._token_expire_at = session.token_expire_at
-
-            logger.debug(f"Session loaded from {self.session_file}")
             return True
-        except Exception as e:
-            logger.warning(f"Failed to load session: {e}")
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as e:
+            logger.warning("Failed to load session (%s)", type(e).__name__)
             return False
 
     def clear_session(self) -> None:
         """Clear current session and delete session file."""
+        self._session_epoch += 1
+        self._refresh_task = None
         self._access_token = None
         self._refresh_token = None
         self._inn = None
         self._token_expire_at = None
-
-        if self.session_file and self.session_file.exists():
-            try:
-                self.session_file.unlink()
-            except OSError as e:
-                logger.debug(f"Failed to delete session file: {e}")
+        with self._session_lock:
+            self._pending_session = None
+            if self.session_file:
+                try:
+                    self.session_file.unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning("Failed to delete session file (%s)", type(e).__name__)
 
     def set_tokens(
         self,
@@ -659,10 +705,10 @@ class MoyNalogClient:
         expire_at: datetime | None = None,
     ) -> None:
         """Set tokens manually (for session restoration)."""
-        self._access_token = access_token
-        self._refresh_token = refresh_token
-        self._inn = inn
-        self._token_expire_at = expire_at
+        self._update_session(access_token, refresh_token, inn, expire_at)
+        self._session_epoch += 1
+        self._refresh_task = None
+        self._refresh_on_401_only = False
 
     # ==================== AUTHENTICATION ====================
 
@@ -704,7 +750,7 @@ class MoyNalogClient:
                 raise InvalidCredentialsError(e.message, code=e.code, response=e.response) from e
             raise AuthenticationError(e.message, code=e.code, response=e.response) from e
 
-        return await self._process_auth_result(data, "password")
+        return await self._process_auth_result(data, "password", username)
 
     async def request_sms_code(self, phone: str) -> SMSChallenge:
         """
@@ -784,14 +830,13 @@ class MoyNalogClient:
     async def _do_refresh_token(self) -> bool:
         """Share an in-flight refresh without cancelling it when one caller leaves."""
         if self._refresh_task is None or self._refresh_task.done():
-            self._refresh_task = asyncio.create_task(self._refresh_tokens())
+            self._refresh_task = asyncio.create_task(self._refresh_tokens(self._session_epoch))
         return await asyncio.shield(self._refresh_task)
 
-    async def _refresh_tokens(self) -> bool:
+    async def _refresh_tokens(self, epoch: int) -> bool:
         """Refresh access token using refresh token."""
-        if not self._refresh_token:
+        if not self._refresh_token or epoch != self._session_epoch:
             return False
-        session = (self._access_token, self._refresh_token, self._inn)
 
         payload = {
             "deviceInfo": self._get_device_info(),
@@ -800,35 +845,24 @@ class MoyNalogClient:
 
         try:
             data = await self._request("POST", "/auth/token", payload)
-            if session != (self._access_token, self._refresh_token, self._inn):
+            if epoch != self._session_epoch:
                 return False
-            new_token = data.get("token")
-            if not new_token:
-                logger.warning("Token refresh response missing 'token' field")
+            result = AuthResult.model_validate(data)
+            if result.profile and self._inn and result.profile.inn != self._inn:
+                logger.warning("Token refresh returned a different account")
                 return False
-            self._access_token = new_token
-            if new_refresh := data.get("refreshToken"):
-                self._refresh_token = new_refresh
-            if expire_in := data.get("tokenExpireIn"):
-                try:
-                    self._token_expire_at = self._parse_datetime(expire_in)
-                except (ValueError, TypeError) as e:
-                    logger.warning(f"Failed to parse token expiration '{expire_in}': {e}")
-                    self._token_expire_at = datetime.now(timezone.utc) + timedelta(hours=1)
-
-            if self.session_file:
-                await self._save_session_async()
-
-            logger.debug("Access token refreshed")
-            return True
-        except ServiceUnavailableError as e:
-            logger.warning(
-                "Token refresh skipped because FNS is temporarily unavailable: %s",
-                e,
+            self._update_session(
+                result.access_token, result.refresh_token or self._refresh_token,
+                self._inn, result.token_expire_in,
             )
+            self._refresh_on_401_only = result.token_expire_in is None
+            await self._save_session_async()
+            return epoch == self._session_epoch
+        except ServiceUnavailableError:
+            logger.warning("Token refresh skipped because FNS is temporarily unavailable")
             return False
-        except (httpx.HTTPError, MoyNalogError) as e:
-            logger.warning(f"Failed to refresh token: {e}")
+        except (httpx.HTTPError, MoyNalogError, ModelValidationError) as e:
+            logger.warning("Failed to refresh token (%s)", type(e).__name__)
             return False
 
     async def refresh_access_token(self) -> bool:
@@ -871,7 +905,7 @@ class MoyNalogClient:
             ReceiptError: Receipt creation failed
             AuthenticationError: Not authenticated
         """
-        item = ServiceItem(name=name, amount=Decimal(str(amount)), quantity=quantity)
+        item = ServiceItem(name=name, amount=amount, quantity=quantity)
         return await self.create_receipt_multi([item], client, payment_type, operation_time)
 
     async def create_receipt_multi(
@@ -944,12 +978,13 @@ class MoyNalogClient:
                 ) from e
             raise ReceiptError(e.message, code=e.code, response=e.response) from e
 
-        receipt_uuid = data.get("approvedReceiptUuid") if isinstance(data, dict) else None
-        if not isinstance(receipt_uuid, str) or not receipt_uuid.strip():
+        try:
+            receipt_uuid = self._validate_receipt_uuid(data.get("approvedReceiptUuid", ""))
+        except ValidationError as e:
             raise ReceiptCreationUnknownError(
-                "No receipt UUID in response; reconcile before submitting again",
+                "Invalid receipt ID in response. Verify the original submission before retrying.",
                 response=data, payload=payload,
-            )
+            ) from e
 
         receipt = Receipt(
             uuid=receipt_uuid,
@@ -962,7 +997,7 @@ class MoyNalogClient:
         receipt.print_url = f"{self.API_URL_V1}/receipt/{self._inn}/{receipt_uuid}/print"
         receipt.json_url = f"{self.API_URL_V1}/receipt/{self._inn}/{receipt_uuid}/json"
 
-        logger.info(f"Receipt created: {receipt_uuid}, amount: {total_amount}")
+        logger.info("Receipt created")
         return receipt
 
     async def find_receipt_candidates(self, payload: dict[str, Any]) -> list[Receipt]:
@@ -1000,6 +1035,7 @@ class MoyNalogClient:
         date = operation_time.astimezone(timezone.utc)
         candidates: dict[str, Receipt] = {}
         offset = 0
+        expected_total: int | None = None
         while True:
             try:
                 incomes = await self.get_incomes(from_date=date, to_date=date, offset=offset)
@@ -1007,6 +1043,21 @@ class MoyNalogClient:
                 raise MoyNalogError("Invalid income list response") from e
             if "items" not in incomes.model_fields_set:
                 raise MoyNalogError("Invalid income list response: expected a content list")
+            next_offset = offset + len(incomes.items)
+            if expected_total is None:
+                expected_total = incomes.total
+            if (
+                ("offset" in incomes.model_fields_set and incomes.offset != offset)
+                or (incomes.has_more and (not incomes.items or incomes.offset != offset))
+                or (incomes.total is not None and incomes.total != expected_total)
+                or (expected_total is not None and (
+                    next_offset > expected_total or incomes.has_more != (next_offset < expected_total)
+                ))
+            ):
+                raise ReceiptCreationUnknownError(
+                    "Inconsistent income pagination. Receipt creation remains unconfirmed.",
+                    payload=payload,
+                )
             for receipt in incomes.items:
                 if (
                     receipt.is_cancelled
@@ -1025,12 +1076,6 @@ class MoyNalogClient:
 
             if not incomes.has_more:
                 return list(candidates.values())
-            next_offset = incomes.offset + len(incomes.items)
-            if next_offset <= offset:
-                raise ReceiptCreationUnknownError(
-                    "Income pagination did not advance; receipt creation remains unconfirmed",
-                    payload=payload,
-                )
             offset = next_offset
 
     async def cancel_receipt(
@@ -1075,21 +1120,34 @@ class MoyNalogClient:
         except ServiceUnavailableError:
             raise
         except MoyNalogError as e:
+            if self.strict_api_errors and isinstance(e, (AuthenticationError, RateLimitError, NetworkError)):
+                raise
             raise ReceiptError(e.message, code=e.code, response=e.response) from e
 
-        cancelled_uuid = data.get("approvedReceiptUuid") or receipt_uuid
+        returned_id = data.get("approvedReceiptUuid", data.get("receiptUuid", receipt_uuid))
+        if returned_id != receipt_uuid:
+            try:
+                same_id = len(receipt_uuid) != 10 and UUID(receipt_uuid) == UUID(returned_id)
+            except (ValueError, AttributeError, TypeError):
+                same_id = False
+            if not same_id:
+                raise ReceiptError("Cancellation response refers to a different receipt")
+        if data.get("error") or data.get("success") is False or (
+            data.get("code") and not data.get("cancellationInfo") and not data.get("success")
+        ):
+            raise ReceiptError("Cancellation was not confirmed", response=data)
 
         receipt = Receipt.model_validate({
             "totalAmount": "0",
             **data,
-            "approvedReceiptUuid": cancelled_uuid,
+            "approvedReceiptUuid": receipt_uuid,
             "cancellationInfo": data.get("cancellationInfo") or {
                 "operationTime": op_time,
                 "comment": reason.value,
             },
         })
 
-        logger.info(f"Receipt cancelled: {cancelled_uuid}")
+        logger.info("Receipt cancelled")
         return receipt
 
     async def get_receipt(self, receipt_uuid: str) -> dict[str, Any] | None:
@@ -1169,59 +1227,17 @@ class MoyNalogClient:
             raise ValidationError("Format must be 'json' or 'print'")
 
         endpoint = f"/receipt/{self._inn}/{receipt_uuid}/{format}"
-        client = await self._get_client()
-
-        if self.auto_refresh_token and self.is_token_expired and self._refresh_token:
-            await self._do_refresh_token()
-        headers = self._get_headers(with_auth=True)
-
-        last_error: Exception | None = None
-        refreshed_on_401 = False
-
-        attempt = 0
-        while attempt < self.max_retries:
-            try:
-                response = await client.get(
-                    f"{self.API_URL_V1}{endpoint}",
-                    headers=headers,
-                    follow_redirects=True,
-                )
-                if response.status_code == 200:
-                    return response.content
-                if response.status_code == 404:
-                    return None
-                if (
-                    response.status_code == 401
-                    and not refreshed_on_401
-                    and self.auto_refresh_token
-                    and self._refresh_token
-                    and (
-                        headers.get("Authorization") != self._get_headers(True).get("Authorization")
-                        or await self._do_refresh_token()
-                    )
-                ):
-                    refreshed_on_401 = True
-                    headers = self._get_headers(with_auth=True)
-                    continue
-                if response.status_code >= 400:
-                    error = self._response_error(response, self._response_data(response))
-                    if response.status_code < 500 or isinstance(error, ServiceUnavailableError):
-                        if type(error) is MoyNalogError and not self.strict_api_errors:
-                            return None
-                        raise error
-                last_error = NetworkError(f"HTTP {response.status_code}")
-
-            except httpx.TimeoutException as e:
-                last_error = NetworkError(f"Request timeout: {e}")
-            except httpx.RequestError as e:
-                last_error = NetworkError(f"Network error: {e}")
-
-            if attempt < self.max_retries - 1:
-                await self._retry_delay(attempt, "Download receipt failed", last_error)
-            attempt += 1
-
-        logger.warning(f"Failed to download receipt {receipt_uuid} after {self.max_retries} attempts: {last_error}")
-        return None
+        try:
+            response = await self._send(
+                "GET", endpoint, with_auth=True, allow_not_found=True, download=True,
+            )
+        except (_ResourceNotFoundError, NetworkError):
+            return None
+        except MoyNalogError as e:
+            if type(e) is MoyNalogError and not self.strict_api_errors:
+                return None
+            raise
+        return response.content if response.status_code == 200 else None
 
     # ==================== INCOMES ====================
 
@@ -1248,6 +1264,11 @@ class MoyNalogClient:
         """
         if not self.is_authenticated:
             raise AuthenticationError("Not authenticated")
+
+        if offset < 0 or limit <= 0:
+            raise ValidationError("Offset must be non-negative and limit must be positive")
+        if from_date and to_date and from_date.date() > to_date.date():
+            raise ValidationError("Start date must not be after end date")
 
         params = {
             "offset": offset,
@@ -1285,7 +1306,12 @@ class MoyNalogClient:
 
         data = await self._request("GET", "/user", with_auth=True)
         profile = UserProfile.model_validate(data)
-        self._inn = profile.inn
+        if self._inn and profile.inn != self._inn:
+            raise AuthenticationError("Profile belongs to a different account")
+        if not self._inn and self._access_token:
+            self._update_session(
+                self._access_token, self._refresh_token, profile.inn, self._token_expire_at,
+            )
         return profile
 
 
@@ -1321,47 +1347,43 @@ class MoyNalogClientSync:
     def __init__(self, **kwargs: Any) -> None:
         self._client = MoyNalogClient(**kwargs)
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._owns_loop = False
         self._closed = False
 
     def _get_loop(self) -> asyncio.AbstractEventLoop:
         if self._closed:
             raise RuntimeError("Client is closed")
-        if self._loop is None or self._loop.is_closed():
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is None or self._loop.is_closed():
                 self._loop = asyncio.new_event_loop()
-                self._owns_loop = True
-            else:
-                raise RuntimeError(
-                    "MoyNalogClientSync cannot be used from async code. "
-                    "Use MoyNalogClient instead."
-                )
-        return self._loop
+            return self._loop
+        raise RuntimeError("MoyNalogClientSync cannot be used from async code. Use MoyNalogClient instead.")
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
-        return self._get_loop().run_until_complete(coro)
+        try:
+            loop = self._get_loop()
+        except RuntimeError:
+            coro.close()
+            raise
+        return loop.run_until_complete(coro)
 
     def close(self) -> None:
         """Close the client and release resources."""
         if self._closed:
             return
-        self._closed = True
         if self._loop and not self._loop.is_closed():
-            self._loop.run_until_complete(self._client.close())
-            if self._owns_loop:
-                self._loop.close()
+            self._run(self._client.close())
+            self._loop.close()
+        else:
+            self._client._save_session()
+        self._closed = True
         self._loop = None
 
     def __del__(self) -> None:
         """Ensure resources are cleaned up."""
-        if not self._closed:
-            # Best effort cleanup - may not work in all cases
-            try:  # noqa: SIM105
-                self.close()
-            except Exception:  # noqa: BLE001
-                pass
+        with suppress(Exception):
+            self.close()
 
     def __enter__(self) -> "MoyNalogClientSync":
         return self

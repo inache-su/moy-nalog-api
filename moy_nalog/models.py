@@ -1,18 +1,28 @@
 """Pydantic models for Moy Nalog API."""
 
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from .enums import IncomeType
+
+
+def _validate_token(value: str) -> str:
+    if not value or not value.isascii() or not value.isprintable() or " " in value:
+        raise ValueError("Invalid token")
+    return value
+
+
+_Token = Annotated[str, AfterValidator(_validate_token)]
+_Account = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]+$")]
 
 # ==================== INPUT MODELS ====================
 
 class ServiceItem(BaseModel):
     """Receipt line item (service/product)."""
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, validate_assignment=True)
 
     name: str = Field(..., min_length=1, max_length=1000, description="Service/product name")
     amount: Decimal = Field(..., gt=0, description="Price per unit in rubles")
@@ -24,8 +34,11 @@ class ServiceItem(BaseModel):
         if isinstance(v, Decimal):
             return v
         if isinstance(v, (int, float, str)):
-            return Decimal(str(v))
-        raise TypeError("amount must be Decimal, int, float, or str")
+            try:
+                return Decimal(str(v))
+            except InvalidOperation as e:
+                raise ValueError("Invalid amount") from e
+        raise ValueError("amount must be Decimal, int, float, or str")
 
     @property
     def total(self) -> Decimal:
@@ -43,7 +56,7 @@ class ServiceItem(BaseModel):
 
 class Client(BaseModel):
     """Client information for receipt."""
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, validate_assignment=True)
 
     income_type: IncomeType = Field(default=IncomeType.INDIVIDUAL, alias="incomeType")
     display_name: str | None = Field(default=None, max_length=1000, alias="displayName")
@@ -55,7 +68,7 @@ class Client(BaseModel):
     def validate_inn(cls, v: str | None) -> str | None:
         if v is not None:
             v = v.strip()
-            if not v.isdigit():
+            if not v.isascii() or not v.isdigit():
                 raise ValueError("INN must contain only digits")
             if len(v) not in (10, 12):
                 raise ValueError("INN must be 10 or 12 digits")
@@ -82,10 +95,10 @@ class Client(BaseModel):
 
 class UserProfile(BaseModel):
     """User profile information."""
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    model_config = ConfigDict(populate_by_name=True, extra="ignore", hide_input_in_errors=True)
 
     id: int | None = None
-    inn: str
+    inn: _Account
     phone: str | None = None
     email: str | None = None
     display_name: str | None = Field(default=None, alias="displayName")
@@ -153,17 +166,19 @@ class IncomeList(BaseModel):
 
 class SMSChallenge(BaseModel):
     """SMS verification challenge."""
-    challenge_token: str = Field(..., alias="challengeToken")
+    model_config = ConfigDict(hide_input_in_errors=True)
+    challenge_token: _Token = Field(..., alias="challengeToken", repr=False)
     expire_date: datetime | None = Field(default=None, alias="expireDate")
     expire_in: int | None = Field(default=None, alias="expireIn", description="Seconds until expiration")
 
 
 class AuthResult(BaseModel):
     """Authentication result."""
-    access_token: str = Field(..., alias="token")
-    refresh_token: str | None = Field(default=None, alias="refreshToken")
+    model_config = ConfigDict(hide_input_in_errors=True)
+    access_token: _Token = Field(..., alias="token", repr=False)
+    refresh_token: _Token | None = Field(default=None, alias="refreshToken", repr=False)
     token_expire_in: datetime | None = Field(default=None, alias="tokenExpireIn")
-    profile: UserProfile | None = None
+    profile: UserProfile | None = Field(default=None, repr=False)
 
 
 def _utc_now() -> datetime:
@@ -172,9 +187,10 @@ def _utc_now() -> datetime:
 
 class SessionData(BaseModel):
     """Saved session data."""
-    access_token: str
-    refresh_token: str | None = None
-    inn: str | None = None
-    device_id: str
+    model_config = ConfigDict(hide_input_in_errors=True)
+    access_token: _Token = Field(repr=False)
+    refresh_token: _Token | None = Field(default=None, repr=False)
+    inn: _Account | None = Field(default=None, repr=False)
+    device_id: str = Field(repr=False)
     token_expire_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utc_now)
