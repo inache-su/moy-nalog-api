@@ -11,7 +11,7 @@ Usage:
 import os
 from decimal import Decimal
 
-from moy_nalog import CancelReason, MoyNalogClientSync
+from moy_nalog import CancelReason, MoyNalogClientSync, MoyNalogError, ReceiptCreationUnknownError
 
 
 def main():
@@ -23,25 +23,18 @@ def main():
         return
 
     with MoyNalogClientSync() as client:
-        # Authenticate
-        print(f"Authenticating as {username[:4]}***...")
-        profile = client.auth_by_password(username, password)
-        print(f"Logged in as: {profile.full_name}")
+        client.auth_by_password(username, password)
 
-        # Create receipt
-        print("\nCreating test receipt...")
-        receipt = client.create_receipt(
-            name="Test service (sync)",
-            amount=Decimal("1.00")
-        )
-        print(f"Created: {receipt.uuid}")
-        print(f"URL: {receipt.print_url}")
-
-        # Cancel it
-        print("\nCanceling...")
+        print("Creating a real receipt and cancelling it.")
+        receipt = client.create_receipt(name="Test service (sync)", amount=Decimal("1.00"))
         client.cancel_receipt(receipt.uuid, reason=CancelReason.MISTAKE)
-        print("Cancelled!")
+        print("Test receipt cancelled.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ReceiptCreationUnknownError:
+        raise SystemExit("Receipt creation is unconfirmed. Check your tax account before retrying.") from None
+    except (MoyNalogError, ValueError) as e:
+        raise SystemExit(f"{type(e).__name__}. Check your tax account for active test receipts.") from None

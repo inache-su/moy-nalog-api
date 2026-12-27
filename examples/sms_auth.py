@@ -8,29 +8,36 @@ Usage:
 
 import asyncio
 from decimal import Decimal
+from getpass import getpass
 
-from moy_nalog import CancelReason, MoyNalogClient, SMSError
+from moy_nalog import (
+    CancelReason,
+    MoyNalogClient,
+    MoyNalogError,
+    ReceiptCreationUnknownError,
+    SMSError,
+)
 
 
 async def main():
     async with MoyNalogClient() as client:
         # Get phone number
-        phone = input("Enter phone (79001234567): ").strip()
+        phone = getpass("Enter your phone number starting with 7: ").strip()
         if not phone:
             print("Phone required")
             return
 
         # Request SMS
-        print(f"Sending SMS to {phone}...")
+        print("Requesting an SMS code.")
         try:
             challenge = await client.request_sms_code(phone)
             print(f"SMS sent! Code valid for {challenge.expire_in} seconds")
         except SMSError as e:
-            print(f"Error: {e}")
+            print(type(e).__name__)
             return
 
         # Get code
-        code = input("Enter code from SMS: ").strip()
+        code = getpass("Enter code from SMS: ").strip()
         if not code:
             print("Code required")
             return
@@ -38,21 +45,22 @@ async def main():
         # Verify
         print("Verifying...")
         try:
-            profile = await client.auth_by_sms(phone, challenge.challenge_token, code)
-            print(f"Success! INN: {profile.inn}")
+            await client.auth_by_sms(phone, challenge.challenge_token, code)
         except SMSError as e:
-            print(f"Error: {e}")
+            print(type(e).__name__)
             return
 
         # Create test receipt
-        print("\nCreating test receipt...")
+        print("Creating a real receipt and cancelling it.")
         receipt = await client.create_receipt("SMS auth test", Decimal("1.00"))
-        print(f"Created: {receipt.print_url}")
-
-        # Cancel
         await client.cancel_receipt(receipt.uuid, CancelReason.MISTAKE)
         print("Test receipt cancelled")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except ReceiptCreationUnknownError:
+        raise SystemExit("Receipt creation is unconfirmed. Check your tax account before retrying.") from None
+    except (MoyNalogError, ValueError) as e:
+        raise SystemExit(f"{type(e).__name__}. Check your tax account for active test receipts.") from None
