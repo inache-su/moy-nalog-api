@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Stop pending requests from switching accounts after login, token replacement or session clearing.
+- Block POST redirects and restrict GET redirects to the same HTTPS host and port.
+- Replace session files atomically, reject unsafe file permissions on POSIX and prevent pending writes from restoring a cleared session.
+- Hide tokens in model representations and remove account and receipt details from client logs.
+
+### Fixed
+- Reuse tokens issued without an expiry until a `401` in the current session. Skip redundant session writes on close.
+- Build the HTTP client off the event loop and share it across concurrent requests.
+- Validate receipt IDs, cancellation responses, pagination and changes to receipt inputs. Preserve specific cancellation errors in strict mode.
+- Check the saved account in the async example. Stop creating test receipts on uncertain submissions and check both download formats on the first receipt.
+
 ### Documentation
 - Restyled both READMEs with kirodev.eu branding and section navigation
 

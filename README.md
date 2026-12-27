@@ -58,8 +58,10 @@ async def main() -> None:
     async with MoyNalogClient(
         session_file=".moy-nalog-session.json",
     ) as client:
-        if not client.is_authenticated:
-            # Password login uses an INN, not a phone number.
+        if client.is_authenticated:
+            if client.inn != "your_inn":
+                raise RuntimeError("The session belongs to a different account")
+        else:
             await client.auth_by_password("your_inn", "your_password")
 
         # This call registers a real receipt in the tax service.
@@ -83,7 +85,7 @@ asyncio.run(main())
 | --- | --- |
 | Clients | `MoyNalogClient` is async-first; `MoyNalogClientSync` delegates to the same implementation |
 | Authentication | Password login by INN, or a two-step phone + SMS challenge |
-| Sessions | Optional JSON persistence, proactive refresh, and one refresh-and-replay after a server `401` |
+| Sessions | Optional session file and token refresh near expiry or after a `401` |
 | Receipts | Single or multiple items, client type, payment type, creation, lookup, download, listing, and cancellation |
 | Transport | Native HTTP/HTTPS proxies, optional SOCKS, configurable timeouts, and bounded network backoff |
 | Failures | Public typed exceptions; validation and API failures are not flattened into transport errors |
@@ -134,13 +136,21 @@ Pass `session_file` to restore and save credentials automatically:
 ```python
 async with MoyNalogClient(session_file=".moy-nalog-session.json") as client:
     if client.is_authenticated:
+        if client.inn != username.strip():
+            raise RuntimeError("The session belongs to a different account")
         profile = await client.get_user_profile()
     else:
         profile = await client.auth_by_password(username, password)
 ```
 
-The file contains access and refresh tokens, the authenticated INN, the device ID, and token
-timestamps. On POSIX systems it is written with owner-only permissions (`0o600`).
+Use a separate client for each account. If you save sessions, give each account its own file.
+The file holds the tokens, access token
+expiry, INN and device ID. The client replaces the file atomically and skips the write on close
+if the session is unchanged. On POSIX, it creates files with mode `0o600` and ignores files owned
+by another user or accessible to the group or others.
+
+After `clear_session()`, `set_tokens()` or a new login, the client does not retry an earlier
+request under the new session. Check any pending receipt submission in the original account.
 
 > **Sensitive session data.** Never commit, share, or log a session file. Add its exact path to
 > `.gitignore`.
@@ -222,10 +232,16 @@ incomes = await client.get_incomes(
 for item in incomes.items:
     print(item.uuid, item.total_amount, item.is_cancelled)
 
-data = await client.get_receipt(incomes.items[0].uuid)
-json_bytes = await client.download_receipt_raw(incomes.items[0].uuid, format="json")
-print_bytes = await client.download_receipt_raw(incomes.items[0].uuid, format="print")
+if incomes.items:
+    receipt_id = incomes.items[0].uuid
+    data = await client.get_receipt(receipt_id)
+    print_bytes = await client.download_receipt_raw(receipt_id, format="print")
 ```
+
+For raw JSON bytes, use `download_receipt_raw(receipt_id, format="json")` in place of `get_receipt()`.
+Each call makes a separate request. The client reuses connections without caching receipts or
+income lists. Before sending a request, `get_incomes()` rejects negative offsets, limits below one
+and date ranges that end before they start.
 
 `get_receipt()` returns `None` only when the API reports `404`. By default, `download_receipt_raw()` returns
 `None` for `404`, permanent client errors such as `403`, or exhausted network/server retries.
@@ -256,6 +272,9 @@ Use `CancelReason.REFUND` for a refund. Receipt IDs are validated before any req
 The client accepts FNS receipt IDs with 10 ASCII letters/digits and retains support for standard UUIDs.
 The public names `Receipt.uuid` and `receipt_uuid` are unchanged and accept either format.
 
+If a `2xx` response is not a JSON object or identifies a different receipt, `cancel_receipt()`
+raises `ReceiptError`. Check the receipt in the tax account before retrying.
+
 The returned `Receipt` has `is_cancelled=True` and retains receipt fields supplied by the server.
 If the response omits cancellation details, `cancellation_info` records the submitted reason and
 operation time; it does not invent a server registration time. If the amount is absent, the return
@@ -273,20 +292,21 @@ Both clients accept
 | Income response missing its list | Preserve the empty `IncomeList` fallback | Raise `MoyNalogError` |
 | Invalid income model fields | Preserve Pydantic validation errors | Raise `MoyNalogError` |
 | Unrecovered `401` or `429` during creation, with no earlier lost response | Preserve the `ReceiptError` wrapper | Raise `TokenExpiredError`/`RateLimitError` |
+| Authentication, rate limit or network failure while processing a cancellation request | `ReceiptError` | Original `AuthenticationError`, `RateLimitError` or `NetworkError` |
 
-Missing credentials still raise `AuthenticationError` before creation in both modes.
+In both modes, missing credentials raise `AuthenticationError` before creation or cancellation.
 The new duplicate and unknown-outcome exceptions inherit from `ReceiptError`, so existing
 `except ReceiptError` handlers still catch them. A failed candidate lookup always raises an error;
 the default income-list fallback must not be used as proof that a receipt was never created.
 
-Near-expiry tokens refresh proactively. If an authenticated request still receives `401`, the
-client can refresh and replay that request once, even with `max_retries=1`. This replay does not
-consume a network retry attempt. Concurrent operations on the same client share an in-flight token
-refresh; cancelling one caller does not cancel the shared refresh. Network and timeout failures
-use the configured bounded backoff. Authentication, rate-limit, maintenance, validation, and other
-API failures keep their public exception types, with the creation wrappers described above.
-Receipt creation has additional uncertainty
-handling described below.
+With automatic refresh enabled and a refresh token available, the client attempts to refresh
+at most once per request, either near expiry or after a `401`. If the server supplies a new token without an expiry, the client reuses it
+until a `401` in the current session. The replay after a `401` works even with `max_retries=1`
+and does not count as a network retry. Concurrent requests share one refresh. Cancelling one
+request leaves the refresh running for the others.
+
+The client retries network failures and timeouts with increasing delays. It does not forward
+a POST on redirect. GET redirects must stay on HTTPS with the same host and port.
 
 ```python
 from moy_nalog import (
@@ -342,6 +362,9 @@ UTC date on the same tax account. It compares the exact operation time, total, p
 line items in order, including quantities. A conflicting income type, when returned, excludes the
 receipt, as does cancellation. Both async and sync clients provide this read-only lookup.
 
+If a page reports the wrong offset or its record count conflicts with `totalCount`,
+the lookup raises `ReceiptCreationUnknownError`.
+
 Every result is a candidate requiring review, even when only one is found. Compare buyer details
 from `get_receipt(candidate.uuid)` with the original payload and your payment records before
 confirming the operation. An empty list, missing receipt fields, multiple candidates, or a lookup
@@ -371,7 +394,7 @@ client = MoyNalogClient(
 | `max_retries` | `3` | Bounded attempts for network and timeout failures |
 | `session_file` | `None` | Optional persisted session path |
 | `auto_refresh_token` | `True` | Refresh tokens near expiration |
-| `strict_api_errors` | `False` | Opt into strict validation and specific creation/download errors |
+| `strict_api_errors` | `False` | Strict response validation and specific receipt errors |
 | `proxy` | `None` | HTTP, HTTPS, SOCKS4, or SOCKS5 proxy URL |
 | `verify_ssl` | `True` | TLS certificate verification |
 | `user_agent` | browser-compatible default | Custom request `User-Agent` |
@@ -397,7 +420,10 @@ from decimal import Decimal
 from moy_nalog import MoyNalogClientSync
 
 with MoyNalogClientSync(session_file=".moy-nalog-session.json") as client:
-    if not client.is_authenticated:
+    if client.is_authenticated:
+        if client.inn != "your_inn":
+            raise RuntimeError("The session belongs to a different account")
+    else:
         client.auth_by_password("your_inn", "your_password")
 
     receipt = client.create_receipt(
@@ -440,10 +466,11 @@ real tax account:
 python scripts/integration_test.py
 ```
 
-Its default `auth_only` mode authenticates and fetches the profile. The optional `full` mode creates,
-downloads, lists, and cancels real receipts. Cleanup is best-effort: inspect the personal cabinet
-after every full run. Logs and artifacts are written under `test_output/` and can contain sensitive
-account data.
+The default `auth_only` mode checks login and profile retrieval. The optional `full` mode
+creates real receipts, downloads the first in both formats and lists incomes. If a submission
+has an unknown outcome, the script stops creating receipts. It attempts to cancel every
+receipt with a confirmed ID on exit. Check the tax account after each full run.
+Keep `test_output/` private. It contains logs, receipt files and a report with receipt IDs.
 
 ## Compatibility and status
 
